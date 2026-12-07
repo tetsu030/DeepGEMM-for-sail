@@ -3,6 +3,7 @@
 #include <deep_gemm/tix/utils.cuh>
 #include <deep_gemm/impls/sparse_mqa_logits_layout.cuh>
 #include <deep_gemm/impls/mqa_logits_utils.cuh>
+#include <deep_gemm/impls/fp4_tensor_head_reduce.cuh>
 
 namespace cutlass::gemm::kernel {
 
@@ -24,20 +25,24 @@ namespace SML = deep_gemm::sparse_mqa_logits;
 //     to its compressed column (slot_base + slot_offset) * sparse_block_kv +
 //     token_in_block.
 // Split metadata (slot bases / offsets) is read straight from global by the
-// consuming threads. Both KV layouts use a three-stage asynchronous ring
-// with the dense kernel's warp-interleave schedule and prefetched SF indices.
+// consuming threads. The original path uses a three-stage asynchronous ring;
+// calibrated P64/block8 shapes use two/three stages and threaded 16B gathers
+// with the same shared byte layout as the AIU writer.
 // Full contiguous splits use one whole-tile AIU copy; other splits retain
 // per-block gathers.
 // ============================================================================
 template <typename ElementQK, typename ElementAcc, typename ElementLogits, typename ElementWeights,
           int BLOCK_QH, int BLOCK_KV, int WARP_QH, int WARP_KV, int kNumQStages, int kNumKVStages,
-          uint32_t SPARSE_BLOCK_KV, uint32_t kNumSlots, bool kIsPaged = false, uint32_t PAGE_KV = 0>
+          uint32_t SPARSE_BLOCK_KV, uint32_t kNumSlots, bool kIsPaged = false, uint32_t PAGE_KV = 0,
+          bool kOptimizedPaged = false>
 class PPUSparseMqaLogitsFP4 {
 public:
     static_assert(cute::is_same_v<ElementQK, uint8_t>, "FP4 sparse MQA logits requires uint8_t ElementQK");
     static_assert(SPARSE_BLOCK_KV == 8 or SPARSE_BLOCK_KV == 16, "Invalid sparse block size");
     static_assert(BLOCK_KV == deep_gemm::sparse_mqa_logits::kSplitKV, "BLOCK_KV must equal one split");
     static_assert(not kIsPaged or (PAGE_KV > 0 and PAGE_KV % SPARSE_BLOCK_KV == 0), "Invalid page shape");
+    static_assert(not kOptimizedPaged || (kIsPaged && PAGE_KV == 64 && SPARSE_BLOCK_KV == 8),
+                  "Threaded gather byte layout is validated for paged P64/block8");
 
     static constexpr int kNumHeads = SML::kNumHeads;            // 32
     static constexpr int kHeadDim = 64;                          // packed (128 / 2)
@@ -70,8 +75,9 @@ public:
 
     static constexpr int NumThreadsPerCTA = size(TiledMma{});
     static constexpr int MaxThreadsPerBlock = CUTE_STATIC_V(size(TiledMma{}));
-    // Three-stage pipeline with dense-style warp interleaving.
-    static_assert(kNumKVStages == 3, "KV pipeline requires exactly three stages");
+    // The ring primes stages-1 groups and waits for the oldest copy group.
+    static_assert(kNumKVStages == 3 || (kOptimizedPaged && kNumKVStages == 2), "Invalid KV pipeline depth");
+    static_assert(not kOptimizedPaged || NumThreadsPerCTA == 256, "Invalid optimized warp geometry");
     static constexpr bool WarpInterleaving = NumThreadsPerCTA == 512;
     static_assert((NumThreadsPerCTA == 256 || NumThreadsPerCTA == 512) && 32 + BLOCK_M <= 256,
                   "KV/SF pipeline producers must fit in warp group 0");
@@ -105,6 +111,18 @@ public:
     using SmemLayoutAtomSFA = typename DefaultOperandSFA::SmemLayoutAtom;
     using SmemLayoutSFA =
         decltype(tile_to_shape(SmemLayoutAtomSFA{}, make_shape(_1{}, Int<BLOCK_M>{}, Int<kNumKVStages>{})));
+    static_assert(not kOptimizedPaged || []() constexpr {
+        for (int stage = 0; stage < kNumKVStages; ++stage) {
+            for (int r = 0; r < BLOCK_M; r += 4) {
+                if (SmemLayoutSFA{}(0, r, stage) % 4 != 0) return false;
+                for (int i = 1; i < 4; ++i)
+                    if (SmemLayoutSFA{}(0, r + i, stage) != SmemLayoutSFA{}(0, r, stage) + i) return false;
+            }
+        }
+        return true;
+    }(), "Vector SF copies require contiguous aligned groups of four scale words");
+    static constexpr uint32_t kSFCopyWidth = kOptimizedPaged ? 4 : 1;
+    static constexpr uint32_t kSFProducerEnd = 32 + BLOCK_M / kSFCopyWidth;
 
     using DefaultOperandSFB =
         cutlass::gemm::config::DefaultGemm_AIU_Operand<cutlass::arch::PPU0015, uint32_t, false, _1, Int<BLOCK_N>, false, 0, false>;
@@ -266,7 +284,8 @@ public:
         const auto schedule_entries = reinterpret_cast<const SML::ScheduleEntry*>(
             kv_splits + header->num_kv_splits);
 
-        // KV/SF producers stay in warp group 0; SF copies remain one u32 per token.
+        // KV/SF producers stay in warp group 0. The calibrated paged path
+        // copies four aligned scale words per producer; fallback is unchanged.
 
         cute::AiuDesc gather_desc;
         gather_desc.template init<ElementQK, false, SPARSE_BLOCK_KV, BLOCK_K>(
@@ -342,7 +361,8 @@ public:
                                            params.ptr_k + static_cast<uint64_t>(physical) * BLOCK_K,
                                            contiguous_desc, 0, 0, 0);
                 }
-            } else if ((NumThreadsPerCTA == 256 || warp_idx < kNumGatherWarps) && lane_idx == 0) {
+            } else if ((NumThreadsPerCTA == 256 || warp_idx < kNumGatherWarps) &&
+                       (kOptimizedPaged || lane_idx == 0)) {
                 CUTE_UNROLL
                 for (int j = 0; j < kBlocksPerGatherWarp; ++j) {
                     const int b = warp_idx * kBlocksPerGatherWarp + j;
@@ -353,12 +373,24 @@ public:
                     resolve_block(physical, 0, &src_kv, &src_sf);
                     ElementQK* dst_kv = shared_storage.smem_k.data() +
                                         kv_stage_idx * kStageBytes + b * kGatherChunkBytes;
-                    GatherAiuCopy::copy(dst_kv, src_kv, gather_desc, 0, 0, 0);
+                    if constexpr (kOptimizedPaged) {
+                        // Match the AIU8x64 byte layout. Each lane copies an
+                        // aligned16B source vector; bits7/8 xor into bits4/5.
+                        // Verified against the native AIU writer at all split
+                        // block offsets and all three stage positions.
+                        const uint32_t src_offset = lane_idx * 16;
+                        const uint32_t dst_offset = src_offset ^ ((src_offset & 0x180u) >> 3);
+                        PPU_CP_ASYNC_CACHEALWAYS<uint4>::copy(
+                            *reinterpret_cast<const uint4*>(src_kv + src_offset),
+                            *reinterpret_cast<uint4*>(dst_kv + dst_offset));
+                    } else {
+                        GatherAiuCopy::copy(dst_kv, src_kv, gather_desc, 0, 0, 0);
+                    }
                 }
             }
             // Keep KV/SF producers in warp group 0 to avoid stale-stage writes.
-            if (thread_idx >= 32 && thread_idx < 32 + BLOCK_M) {
-                const uint32_t row = thread_idx - 32;
+            if (thread_idx >= 32 && thread_idx < kSFProducerEnd) {
+                const uint32_t row = (thread_idx - 32) * kSFCopyWidth;
                 const uint32_t physical = prefetched ? prefetched_physical : __ldg(
                     &split.kv_block_infos[row / SPARSE_BLOCK_KV].physical_kv_block_idx);
                 const uint32_t* src;
@@ -374,7 +406,12 @@ public:
                 }
                 uint32_t* dst = shared_storage.smem_k_sf.data() +
                                 SmemLayoutSFA{}(0, row, kv_stage_idx);
-                PPU_CP_ASYNC_CACHEALWAYS<uint32_t>::copy(*src, *dst);
+                if constexpr (kOptimizedPaged) {
+                    PPU_CP_ASYNC_CACHEALWAYS<uint4>::copy(
+                        *reinterpret_cast<const uint4*>(src), *reinterpret_cast<uint4*>(dst));
+                } else {
+                    PPU_CP_ASYNC_CACHEALWAYS<uint32_t>::copy(*src, *dst);
+                }
             }
         };
 
@@ -386,17 +423,22 @@ public:
                                    const uint32_t q0_slot_base, const uint32_t q1_slot_base,
                                    const uint32_t q_token_base, const uint32_t num_q_tokens, const uint32_t slot_offsets_0,
                                    const uint32_t slot_offsets_1) {
-            constexpr int kTotalTransforms = 4 * size<2>(accum);
-            __ppu_bfloat162 sum_0 = {0, 0};
-            __ppu_bfloat162 sum_1 = {0, 0};
-            uint32_t cvt_buf[kTotalTransforms];
-            deep_gemm::cvt_accum_to_bf16x2_buf<kTotalTransforms>(accum, m_block, cvt_buf);
-            __ppu_sched_bound();
-            deep_gemm::fma2_phase_tCrW<kTotalTransforms>(cvt_buf, tCrW, sum_0, sum_1);
-            __ppu_bfloat16 v_0_bf = __hadd(__low2bfloat16(sum_0), __high2bfloat16(sum_0));
-            __ppu_bfloat16 v_1_bf = __hadd(__low2bfloat16(sum_1), __high2bfloat16(sum_1));
-            __ppu_bfloat162 packed = deep_gemm::shfl_xor_reduce_bf16x2({v_0_bf, v_1_bf});
-            if (warp_q_idx >= num_q_tokens)
+            __ppu_bfloat162 packed;
+            if constexpr (kOptimizedPaged) {
+                packed = deep_gemm::fp4_tensor_head_reduce(accum, m_block, tCrW);
+            } else {
+                constexpr int kTotalTransforms = 4 * size<2>(accum);
+                __ppu_bfloat162 sum_0 = {0, 0};
+                __ppu_bfloat162 sum_1 = {0, 0};
+                uint32_t cvt_buf[kTotalTransforms];
+                deep_gemm::cvt_accum_to_bf16x2_buf<kTotalTransforms>(accum, m_block, cvt_buf);
+                __ppu_sched_bound();
+                deep_gemm::fma2_phase_tCrW<kTotalTransforms>(cvt_buf, tCrW, sum_0, sum_1);
+                __ppu_bfloat16 v_0_bf = __hadd(__low2bfloat16(sum_0), __high2bfloat16(sum_0));
+                __ppu_bfloat16 v_1_bf = __hadd(__low2bfloat16(sum_1), __high2bfloat16(sum_1));
+                packed = deep_gemm::shfl_xor_reduce_bf16x2({v_0_bf, v_1_bf});
+            }
+            if (warp_q_idx >= num_q_tokens || (kOptimizedPaged && (lane_idx & 3) != 0))
                 return;
 
             const uint32_t q_slot_base = warp_q_idx == 0 ? q0_slot_base : q1_slot_base;
@@ -428,7 +470,7 @@ public:
             // The previous entry drained copies and synchronized.
             load_q_g2s(entry);
             const uint32_t num_splits = entry.kv_split_end - entry.kv_split_begin;
-            // Prime two stages; empty commits preserve wait<1> for short entries.
+            // Empty commits preserve wait<stages-2> for short entries.
             for (uint32_t pipe = 0; pipe < kNumKVStages - 1; ++pipe) {
                 if (pipe < num_splits)
                     load_kv_gather(entry.kv_split_begin + pipe, pipe);
@@ -444,9 +486,9 @@ public:
             uint32_t next_sf_physical = 0;
             {
                 const uint32_t next = kNumKVStages - 1;
-                if (next < num_splits && thread_idx >= 32 && thread_idx < 32 + BLOCK_M)
+                if (next < num_splits && thread_idx >= 32 && thread_idx < kSFProducerEnd)
                     next_sf_physical = __ldg(&kv_splits[entry.kv_split_begin + next]
-                        .kv_block_infos[(thread_idx - 32) / SPARSE_BLOCK_KV].physical_kv_block_idx);
+                        .kv_block_infos[(thread_idx - 32) * kSFCopyWidth / SPARSE_BLOCK_KV].physical_kv_block_idx);
             }
 
             uint32_t kv_stage_idx = 0;
@@ -466,9 +508,9 @@ public:
                 next_sf_physical = 0;
                 {
                     const uint32_t next = split_in_entry + kNumKVStages;
-                    if (next < num_splits && thread_idx >= 32 && thread_idx < 32 + BLOCK_M)
+                    if (next < num_splits && thread_idx >= 32 && thread_idx < kSFProducerEnd)
                         next_sf_physical = __ldg(&kv_splits[entry.kv_split_begin + next]
-                            .kv_block_infos[(thread_idx - 32) / SPARSE_BLOCK_KV].physical_kv_block_idx);
+                            .kv_block_infos[(thread_idx - 32) * kSFCopyWidth / SPARSE_BLOCK_KV].physical_kv_block_idx);
                 }
                 constexpr int M_BLOCK = size<1>(accum);
                 constexpr int N_BLOCK = size<2>(accum);
