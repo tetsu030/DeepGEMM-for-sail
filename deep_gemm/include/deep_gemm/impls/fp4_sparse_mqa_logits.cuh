@@ -26,7 +26,7 @@ namespace SML = deep_gemm::sparse_mqa_logits;
 //     token_in_block.
 // Split metadata (slot bases / offsets) is read straight from global by the
 // consuming threads. The original path uses a three-stage asynchronous ring;
-// calibrated P64/block8 shapes use two/three stages and threaded 16B gathers
+// calibrated P64/P128 block8 shapes use two/three stages and threaded 16B gathers
 // with the same shared byte layout as the AIU writer.
 // Full contiguous splits use one whole-tile AIU copy; other splits retain
 // per-block gathers.
@@ -41,8 +41,10 @@ public:
     static_assert(SPARSE_BLOCK_KV == 8 or SPARSE_BLOCK_KV == 16, "Invalid sparse block size");
     static_assert(BLOCK_KV == deep_gemm::sparse_mqa_logits::kSplitKV, "BLOCK_KV must equal one split");
     static_assert(not kIsPaged or (PAGE_KV > 0 and PAGE_KV % SPARSE_BLOCK_KV == 0), "Invalid page shape");
-    static_assert(not kOptimizedPaged || (kIsPaged && PAGE_KV == 64 && SPARSE_BLOCK_KV == 8),
-                  "Threaded gather byte layout is validated for paged P64/block8");
+    // The shared tile remains 8x64 bytes at either page size; only global
+    // page/block resolution changes. Each block stays inside its physical page.
+    static_assert(not kOptimizedPaged || (kIsPaged && (PAGE_KV == 64 || PAGE_KV == 128) && SPARSE_BLOCK_KV == 8),
+                  "Threaded gather requires paged P64/P128 with block8");
 
     static constexpr int kNumHeads = SML::kNumHeads;            // 32
     static constexpr int kHeadDim = 64;                          // packed (128 / 2)
@@ -424,7 +426,7 @@ public:
                                    const uint32_t q_token_base, const uint32_t num_q_tokens, const uint32_t slot_offsets_0,
                                    const uint32_t slot_offsets_1) {
             __ppu_bfloat162 packed;
-            if constexpr (kOptimizedPaged) {
+            if constexpr (kOptimizedPaged && PAGE_KV == 64) {
                 packed = deep_gemm::fp4_tensor_head_reduce(accum, m_block, tCrW);
             } else {
                 constexpr int kTotalTransforms = 4 * size<2>(accum);
