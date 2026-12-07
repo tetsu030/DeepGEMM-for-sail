@@ -26,13 +26,11 @@ static void mega_mhc(
     const std::optional<torch::Tensor>& y_fp8, const std::optional<torch::Tensor>& y_gemm_sf,
     const std::optional<torch::Tensor>& y_routed_sf, const std::optional<torch::Tensor>& y_shared_sf,
     int shared_sf_block_m, const std::optional<torch::Tensor>& y_token_sf,
-    bool token_fp8_sglang_compat,
     const std::optional<torch::Tensor>& shared_expert) {
     DG_HOST_ASSERT(y_routed_sf.has_value() == y_shared_sf.has_value());
     DG_HOST_ASSERT(y_bf16.has_value() or y_fp8.has_value());
     const int num_sf = y_gemm_sf.has_value() + y_routed_sf.has_value() + y_token_sf.has_value();
     DG_HOST_ASSERT(num_sf == static_cast<int>(y_fp8.has_value()));
-    DG_HOST_ASSERT(not token_fp8_sglang_compat or y_token_sf.has_value());
     DG_HOST_ASSERT(y_shared_sf.has_value() ? shared_sf_block_m > 0 : shared_sf_block_m == 0);
     DG_HOST_ASSERT(hc_mult == 4);
     const bool shifted = shifted_prev_mix.has_value();
@@ -177,7 +175,7 @@ static void mega_mhc(
         y_primary_sf ? static_cast<int32_t*>(y_primary_sf->data_ptr()) : nullptr,
         y_shared_sf ? y_shared_sf->data_ptr<int32_t>() : nullptr,
         y_primary_sf ? y_primary_sf->stride(0) : 0, y_primary_sf ? y_primary_sf->stride(1) : 0,
-        y_shared_sf ? y_shared_sf->stride(1) : 0, token_fp8_sglang_compat,
+        y_shared_sf ? y_shared_sf->stride(1) : 0,
         shared_expert ? static_cast<const __ppu_bfloat16*>(shared_expert->data_ptr()) : nullptr};
     run_mega_mhc(plan, args, x.options());
 }
@@ -194,7 +192,6 @@ static void register_apis(pybind11::module_& m) {
           py::arg("y_fp8") = std::nullopt, py::arg("y_gemm_sf") = std::nullopt,
           py::arg("y_routed_sf") = std::nullopt, py::arg("y_shared_sf") = std::nullopt,
           py::arg("shared_sf_block_m") = 0, py::arg("y_token_sf") = std::nullopt,
-          py::arg("token_fp8_sglang_compat") = false,
           py::arg("shared_expert") = std::nullopt);
 }
 
