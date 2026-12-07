@@ -359,11 +359,11 @@ public:
         static_assert(!IndependentKVGroups || (kNumMathWarpGroups == 2 && WarpOnGroup == 4));
         // Apply the same FP32 head sum to singleton, short and reused H32
         // groups, so ragged rows keep the uniform path's accuracy contract.
-        constexpr bool TensorHeadReduction = kGrouped && kNumHeads == 32 &&
+        constexpr bool TensorHeadReduction = !PhysicalUnion && kGrouped && kNumHeads == 32 &&
             kNumQStages == 1 && WARP_M == 64 && SPLIT_MBLOCK && !WarpInterleaving;
         // A singleton uses pairs of Q-axis warps for the two M halves. This
         // needs two KV chunks per pipeline step, leaving a second shared stage.
-        constexpr bool FoldSingleQ = kGrouped && !kReuseRequest && kFixedQSpan == 1 &&
+        constexpr bool FoldSingleQ = !PhysicalUnion && kGrouped && !kReuseRequest && kFixedQSpan == 1 &&
             kNextN == 4 && kNumHeads == 32 && WARP_M == 64 && SPLIT_MBLOCK;
         constexpr int StorageQSpan = FoldSingleQ ? 2 : kFixedQSpan;
         static_assert(!kReuseRequest || !WarpInterleaving);

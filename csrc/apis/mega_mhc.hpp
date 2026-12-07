@@ -26,9 +26,11 @@ static void mega_mhc(
     const std::optional<torch::Tensor>& y_fp8, const std::optional<torch::Tensor>& y_gemm_sf,
     const std::optional<torch::Tensor>& y_routed_sf, const std::optional<torch::Tensor>& y_shared_sf,
     int shared_sf_block_m, const std::optional<torch::Tensor>& y_token_sf,
+    const std::optional<torch::Tensor>& y_fp4, const std::optional<torch::Tensor>& y_fp4_sf,
     const std::optional<torch::Tensor>& shared_expert) {
     DG_HOST_ASSERT(y_routed_sf.has_value() == y_shared_sf.has_value());
-    DG_HOST_ASSERT(y_bf16.has_value() or y_fp8.has_value());
+    DG_HOST_ASSERT(y_fp4.has_value() == y_fp4_sf.has_value());
+    DG_HOST_ASSERT(y_bf16.has_value() or y_fp8.has_value() or y_fp4.has_value());
     const int num_sf = y_gemm_sf.has_value() + y_routed_sf.has_value() + y_token_sf.has_value();
     DG_HOST_ASSERT(num_sf == static_cast<int>(y_fp8.has_value()));
     DG_HOST_ASSERT(y_shared_sf.has_value() ? shared_sf_block_m > 0 : shared_sf_block_m == 0);
@@ -70,6 +72,17 @@ static void mega_mhc(
     if (y_bf16.has_value()) check_dense(*y_bf16, {t, h}, torch::kBFloat16);
     if (y_fp8.has_value()) check_dense(*y_fp8, {t, h}, torch::kFloat8_e4m3fn);
     if (y_token_sf.has_value()) check_dense(*y_token_sf, {t, 1}, torch::kFloat);
+    if (y_fp4.has_value()) {
+        check_dense(*y_fp4, {t, h / 2}, torch::kUInt8);
+        DG_HOST_ASSERT(y_fp4_sf->is_contiguous() and y_fp4_sf->device() == x.device());
+        if (y_fp4_sf->scalar_type() == torch::kUInt8) {
+            DG_HOST_ASSERT(y_fp4_sf->sizes() == at::IntArrayRef({t, h / 32}));
+        } else if (y_fp4_sf->scalar_type() == torch::kUInt16) {
+            DG_HOST_ASSERT(y_fp4_sf->sizes() == at::IntArrayRef({t, h / 64}));
+        } else {
+            DG_HOST_ASSERT(false and "y_fp4_sf must be uint8 [t, h/32] or uint16 [t, h/64]");
+        }
+    }
     const int64_t shared_rows = y_shared_sf.has_value() ?
         ceil_div<int64_t>(t64, shared_sf_block_m) * align<int64_t>(shared_sf_block_m, 128) : 0;
     for (const auto& sf : {y_gemm_sf, y_routed_sf, y_shared_sf}) {
@@ -105,6 +118,10 @@ static void mega_mhc(
     if (shifted) DG_HOST_ASSERT(aligned(*shifted_prev_mix, 16));
     if (y_bf16.has_value()) DG_HOST_ASSERT(aligned(*y_bf16, 16));
     if (y_fp8.has_value()) DG_HOST_ASSERT(aligned(*y_fp8, 8));
+    if (y_fp4.has_value()) {
+        DG_HOST_ASSERT(aligned(*y_fp4, 4));
+        DG_HOST_ASSERT(aligned(*y_fp4_sf, 4));
+    }
 
     using ByteRange = std::pair<uintptr_t, uintptr_t>;
     const auto byte_range = [](const torch::Tensor& v) -> ByteRange {
@@ -124,7 +141,7 @@ static void mega_mhc(
         check_overlap(range);
         output_ranges.push_back(range);
     }
-    for (const auto& v : {new_prev_mix, y_bf16, y_fp8, y_gemm_sf, y_routed_sf, y_shared_sf, y_token_sf}) {
+    for (const auto& v : {new_prev_mix, y_bf16, y_fp8, y_gemm_sf, y_routed_sf, y_shared_sf, y_token_sf, y_fp4, y_fp4_sf}) {
         if (!v) continue;
         auto range = byte_range(*v);
         if (y_shared_sf && v->data_ptr() == y_shared_sf->data_ptr())
@@ -146,22 +163,18 @@ static void mega_mhc(
     DG_HOST_ASSERT(arch == AC_PPU0010 or arch == AC_PPU0015);
     const bool tc01 = arch == AC_PPU0010;
     if (tc01) DG_HOST_ASSERT(t64 <= INT_MAX / 26);
-    DG_HOST_ASSERT((not tc01 or not y_fp8.has_value()) and
+    DG_HOST_ASSERT((not tc01 or (not y_fp8.has_value() and not y_fp4.has_value())) and
                    "810E Mega-mHC supports BF16 output only");
     const int num_sms = get_num_sms();
     const int tensor_cu_count = tc01 && !shifted ? device_runtime->get_tensor_cu_count() : 0;
     const auto plan = select_mega_mhc_plan(t, h, num_sinkhorn_iters, num_sms, tensor_cu_count, tc01,
         y_bf16.has_value(), y_fp8.has_value(), shared_sf_block_m, y_token_sf.has_value(),
-        at::cuda::getCurrentDeviceProperties()->multiProcessorCount, shifted);
+        at::cuda::getCurrentDeviceProperties()->multiProcessorCount, shifted, y_fp4.has_value());
     const auto& y_primary_sf = y_token_sf.has_value() ? y_token_sf :
                                y_routed_sf.has_value() ? y_routed_sf : y_gemm_sf;
     if (shared_expert) {
-        const bool wide_tile = !plan.config.single &&
-                               (plan.config.splits == 80 || plan.config.splits == 40);
-        const bool single_tile = plan.config.single && t == 256 && h == 5120 &&
-                                 plan.config.tile_m == 32;
-        DG_HOST_ASSERT(shifted && !tc01 && (wide_tile || single_tile) &&
-                       "shared_expert requires a supported shifted M890P Mega-mHC plan");
+        DG_HOST_ASSERT(shifted && !tc01 && h == 5120 && num_sinkhorn_iters == 20 &&
+                       "shared_expert requires shifted M890P H=5120 Iters=20 Mega-mHC");
     }
     mhc::Args args{
         static_cast<const __ppu_bfloat16*>(x.data_ptr()), static_cast<const __ppu_bfloat16*>(residual.data_ptr()),
@@ -176,11 +189,15 @@ static void mega_mhc(
         y_shared_sf ? y_shared_sf->data_ptr<int32_t>() : nullptr,
         y_primary_sf ? y_primary_sf->stride(0) : 0, y_primary_sf ? y_primary_sf->stride(1) : 0,
         y_shared_sf ? y_shared_sf->stride(1) : 0,
-        shared_expert ? static_cast<const __ppu_bfloat16*>(shared_expert->data_ptr()) : nullptr};
+        shared_expert ? static_cast<const __ppu_bfloat16*>(shared_expert->data_ptr()) : nullptr,
+        nullptr, nullptr,
+        y_fp4 ? static_cast<uint8_t*>(y_fp4->data_ptr()) : nullptr,
+        y_fp4_sf ? static_cast<uint32_t*>(y_fp4_sf->data_ptr()) : nullptr};
     run_mega_mhc(plan, args, x.options());
 }
 
 static void register_apis(pybind11::module_& m) {
+    m.attr("mega_mhc_supports_shared_expert") = true;
     m.attr("mega_mhc_supports_shared_expert_256") = true;
     m.def("mega_mhc", &mega_mhc,
           py::arg("x"), py::arg("residual"), py::arg("shifted_prev_mix"), py::arg("post_mix"),
@@ -192,6 +209,7 @@ static void register_apis(pybind11::module_& m) {
           py::arg("y_fp8") = std::nullopt, py::arg("y_gemm_sf") = std::nullopt,
           py::arg("y_routed_sf") = std::nullopt, py::arg("y_shared_sf") = std::nullopt,
           py::arg("shared_sf_block_m") = 0, py::arg("y_token_sf") = std::nullopt,
+          py::arg("y_fp4") = std::nullopt, py::arg("y_fp4_sf") = std::nullopt,
           py::arg("shared_expert") = std::nullopt);
 }
 
