@@ -1505,7 +1505,8 @@ public:
     };
     static constexpr int SharedStorageSize = Kernel::SharedStorageSize;
     static constexpr int MaxThreadsPerBlock = Kernel::MaxThreadsPerBlock;
-    static constexpr int MinBlocksPerMultiprocessor = WorkersPerCU;
+    // The metadata worker count can change without retuning the union kernel.
+    static constexpr int MinBlocksPerMultiprocessor = WorkersPerCU < 5 ? WorkersPerCU : 5;
 
     CUTLASS_DEVICE void operator()(const Params& params, char* smem) {
         const auto& p = params.base;

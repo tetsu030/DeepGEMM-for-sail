@@ -934,7 +934,8 @@ torch::Tensor fp4_physical_union_mqa_logits(const std::pair<torch::Tensor, torch
     require_shape(blocks, torch::kInt32, {256, 8192});
     require_shape(lengths, torch::kInt32, {1024, 1});
     require_shape(owners, torch::kInt32, {1024});
-    constexpr int workers_per_cu = deep_gemm_mqa_common::FP4PagedVarlenConfig::blocks_per_cu(32);
+    // Match the plan used by get_paged_mqa_logits_metadata for this P128 layout.
+    const int workers_per_cu = deep_gemm_mqa_common::get_fp4_varlen_tile(32, 128).tb_per_cu;
     const int workers = workers_per_cu * get_num_sms();
     TORCH_CHECK(schedule.scalar_type() == torch::kInt32 && schedule.is_contiguous() &&
                 schedule.dim() == 2 && schedule.size(1) == 2 && schedule.size(0) == workers + 1,
