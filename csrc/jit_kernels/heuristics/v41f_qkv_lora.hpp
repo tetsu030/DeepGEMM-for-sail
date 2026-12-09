@@ -261,7 +261,7 @@ inline V41fQkvPlan select_v41f_qkv_plan(int m, int n, int num_sms, bool cooperat
     const bool native_cooperative_shape = num_sms == 39 &&
         ((m > 2 * 64 && m <= 2 * 160) || (m > 2 * 192 && m < 2 * 256));
     const bool m890l_cooperative_probe = num_sms == 36 && m == 256 &&
-        get_env<int>("DG_V41F_QKV_M890L_COOPERATIVE_PROBE", 0) == 1;
+        get_env<int>("DG_V41F_QKV_M890L_COOPERATIVE_PROBE", 1) == 1;
     const bool cooperative_rows = cooperative_supported &&
         (native_cooperative_shape || m890l_cooperative_probe);
     const bool prefill = m >= 512 && num_sms == 39;
